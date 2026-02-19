@@ -1,7 +1,6 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 
 #define NUM_TASKS 3
 #define SIMULATION_TIME_MS 10000
@@ -10,18 +9,18 @@ typedef struct {
     int id;
     int period_ms;
     int execution_time_ms;
-    DWORD next_deadline;
-    HANDLE thread;
-    DWORD thread_id;
+    // Scheduling state
+    unsigned long long next_release_ms; // absolute time (GetTickCount64)
+    unsigned long long deadline_ms;     // absolute deadline for current job
+    int remaining_ms;                   // remaining execution for current job
 } Task;
 
 Task tasks[NUM_TASKS] = {
-    {1, 1000, 200, 0, NULL, 0},
-    {2, 2000, 300, 0, NULL, 0},
-    {3, 4000, 400, 0, NULL, 0}
+    {1, 1000, 200, 0, 0, 0},
+    {2, 2000, 300, 0, 0, 0},
+    // Make task 3 long so it will be preempted by earlier deadlines
+    {3, 4000, 2500, 0, 0, 0}
 };
-
-CRITICAL_SECTION lock;
 
 void print_timestamp(const char* message, int task_id) {
     SYSTEMTIME time;
@@ -31,68 +30,105 @@ void print_timestamp(const char* message, int task_id) {
            task_id, message);
 }
 
-DWORD WINAPI TaskFunction(LPVOID param) {
-    Task* task = (Task*)param;
-    while (1) {
-        EnterCriticalSection(&lock);
-        print_timestamp("running...", task->id);
-        LeaveCriticalSection(&lock);
-
-        Sleep(task->execution_time_ms);
-
-        EnterCriticalSection(&lock);
-        print_timestamp("completed.", task->id);
-        LeaveCriticalSection(&lock);
-
-        Sleep(task->period_ms - task->execution_time_ms);
-        task->next_deadline = GetTickCount() + task->period_ms;
+int main() {
+    // Initialize release times to start at t0
+    unsigned long long t0 = GetTickCount64();
+    for (int i = 0; i < NUM_TASKS; ++i) {
+        tasks[i].next_release_ms = t0; // first release at start
+        tasks[i].deadline_ms = 0;
+        tasks[i].remaining_ms = 0;
     }
-    return 0;
-}
 
-void EDFScheduler() {
-    DWORD start_time = GetTickCount();
-    DWORD now;
+    printf("Starting deterministic EDF scheduler (single-core simulation)\n");
 
-    while ((now = GetTickCount()) - start_time < SIMULATION_TIME_MS) {
-        // Find task with earliest deadline
-        int earliest = -1;
-        DWORD min_deadline = ~0U;
-        for (int i = 0; i < NUM_TASKS; i++) {
-            if (tasks[i].next_deadline <= now && tasks[i].next_deadline < min_deadline) {
-                earliest = i;
-                min_deadline = tasks[i].next_deadline;
+    unsigned long long tend = t0 + SIMULATION_TIME_MS;
+    unsigned long long now = t0;
+
+    int current = -1; // index of currently running task
+
+    // High-resolution counters for busy-waiting 1 ms slices
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+
+    while ((now = GetTickCount64()) < tend) {
+        // Process releases
+        for (int i = 0; i < NUM_TASKS; ++i) {
+            while (tasks[i].next_release_ms <= now) {
+                // New job released
+                if (tasks[i].remaining_ms > 0) {
+                    // previous job not finished — queue the new job (accumulate remaining)
+                    tasks[i].remaining_ms += tasks[i].execution_time_ms;
+                } else {
+                    tasks[i].remaining_ms = tasks[i].execution_time_ms;
+                }
+                tasks[i].deadline_ms = tasks[i].next_release_ms + tasks[i].period_ms;
+                print_timestamp("released", tasks[i].id);
+                tasks[i].next_release_ms += tasks[i].period_ms;
             }
         }
 
-        if (earliest != -1) {
-            ResumeThread(tasks[earliest].thread);
-            Sleep(tasks[earliest].execution_time_ms);
-            SuspendThread(tasks[earliest].thread);
-            tasks[earliest].next_deadline = now + tasks[earliest].period_ms;
-        } else {
-            Sleep(10); // idle wait
+        // Pick ready job with earliest deadline
+        int pick = -1;
+        unsigned long long best_dead = (unsigned long long)-1;
+        for (int i = 0; i < NUM_TASKS; ++i) {
+            if (tasks[i].remaining_ms > 0 && tasks[i].deadline_ms < best_dead) {
+                best_dead = tasks[i].deadline_ms;
+                pick = i;
+            }
+        }
+
+        if (pick == -1) {
+            // idle: sleep a short time until next release or end
+            unsigned long long next_t = tend;
+            for (int i = 0; i < NUM_TASKS; ++i) if (tasks[i].next_release_ms < next_t) next_t = tasks[i].next_release_ms;
+            unsigned long long sleep_ms = (next_t > now) ? (next_t - now) : 1;
+            if (now + sleep_ms > tend) sleep_ms = tend - now;
+            Sleep((DWORD)sleep_ms);
+            continue;
+        }
+
+        // If we switched tasks, log preemption (for old) and running (for new)
+        if (current != pick) {
+            if (current != -1) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "preempted by Task %d", tasks[pick].id);
+                print_timestamp(buf, tasks[current].id);
+            }
+            print_timestamp("running...", tasks[pick].id);
+            current = pick;
+        }
+
+        // Run for 1 ms slice (busy-wait)
+        LARGE_INTEGER start, cur;
+        QueryPerformanceCounter(&start);
+        double target = (double)freq.QuadPart / 1000.0; // ticks per ms
+        do { QueryPerformanceCounter(&cur); } while ((double)(cur.QuadPart - start.QuadPart) < target);
+
+        // advance time and decrement remaining
+        now = GetTickCount64();
+        tasks[pick].remaining_ms -= 1;
+
+        // If job completed
+        if (tasks[pick].remaining_ms <= 0) {
+            print_timestamp("completed.", tasks[pick].id);
+            current = -1;
+            // continue — releases processed at top of loop
+            continue;
+        }
+
+        // Check if any higher-priority (earlier deadline) job became ready to preempt
+        for (int i = 0; i < NUM_TASKS; ++i) {
+            if (i == pick) continue;
+            if (tasks[i].remaining_ms > 0 && tasks[i].deadline_ms < tasks[pick].deadline_ms) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "preempted by Task %d", tasks[i].id);
+                print_timestamp(buf, tasks[pick].id);
+                current = -1; // force scheduler to pick the higher-deadline job next iteration
+                break;
+            }
         }
     }
-}
 
-int main() {
-    InitializeCriticalSection(&lock);
-
-    for (int i = 0; i < NUM_TASKS; i++) {
-        tasks[i].next_deadline = GetTickCount() + tasks[i].period_ms;
-        tasks[i].thread = CreateThread(NULL, 0, TaskFunction, &tasks[i], CREATE_SUSPENDED, &tasks[i].thread_id);
-    }
-
-    printf("Starting EDF Scheduler Simulation...\n");
-    EDFScheduler();
-
-    for (int i = 0; i < NUM_TASKS; i++) {
-        TerminateThread(tasks[i].thread, 0);
-        CloseHandle(tasks[i].thread);
-    }
-
-    DeleteCriticalSection(&lock);
     printf("EDF Scheduling simulation ended.\n");
     return 0;
 }

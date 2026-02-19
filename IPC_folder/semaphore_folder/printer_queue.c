@@ -5,7 +5,7 @@
 #include <time.h>
 
 #define NUM_USERS 5
-#define NUM_PRINTERS 5
+#define NUM_PRINTERS 2
 
 sem_t printer_sem;
 

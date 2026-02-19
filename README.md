@@ -32,3 +32,9 @@ Prerequisites:
 
 Please note: dont push any changes into this repo. 
 
+
+
+#Compile Command 
+
+- C:\msys64\ucrt64\bin\gcc.exe -std=c11 -Wall -Wextra -O2 -g ".\RMS_algo.c" -o ".\RMS_algo.exe"
+
