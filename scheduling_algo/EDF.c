@@ -3,7 +3,7 @@
 #include <stdlib.h>
 
 #define NUM_TASKS 3
-#define SIMULATION_TIME_MS 10000
+#define SIMULATION_TIME_MS 25000
 
 typedef struct {
     int id;
@@ -132,3 +132,8 @@ int main() {
     printf("EDF Scheduling simulation ended.\n");
     return 0;
 }
+
+
+// T1: P=500 ms, C=100 ms
+// T2: P=1000 ms, C=150 ms
+// T3: P=2000 ms, C=200 ms Total U = 0.2 + 0.15 + 0.1 = 0.45 (well under 1). This shows periodic release ordering and occasional preemption but mostly each task finishes inside its period.
